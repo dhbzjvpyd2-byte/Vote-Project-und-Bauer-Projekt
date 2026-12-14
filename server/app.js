@@ -1,7 +1,5 @@
 import crypto from 'node:crypto';
-import path from 'node:path';
 import http from 'node:http';
-import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Server } from 'socket.io';
 import {
@@ -17,17 +15,14 @@ import {
   saveGameResults,
   settlePendingGames,
   startPendingGame,
+  touchPendingGames,
 } from './db.js';
 import { ITEM_BY_ID, SHOP_ITEMS } from './shop.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DIST_DIR = path.join(__dirname, '..', 'dist');
-const PORT = Number(process.env.PORT || 3000);
-
-const app = express();
+export const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '32kb' }));
-const httpServer = http.createServer(app);
+export const httpServer = http.createServer(app);
 const io = new Server(httpServer, {
   serveClient: false,
   pingInterval: 12000,
@@ -35,7 +30,7 @@ const io = new Server(httpServer, {
   maxHttpBufferSize: 100_000,
 });
 
-/** Rooms live in memory. Player profiles, coins and purchases live in SQLite. */
+/** Rooms live in memory. Player profiles, coins and purchases live in Netlify Database. */
 const rooms = new Map();
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_STUDENTS = 80;
@@ -59,6 +54,28 @@ const normalizeCode = (value) =>
 
 const reply = (ack, data) => {
   if (typeof ack === 'function') ack(data);
+};
+
+/** Socket handlers may be async. A failed database call still answers the client. */
+const safeHandler = (handler) => async (payload = {}, ack) => {
+  try {
+    await handler(payload ?? {}, ack);
+  } catch (error) {
+    console.error('Socket-Fehler:', error);
+    reply(ack, { ok: false, error: 'Das hat nicht geklappt. Bitte versuche es noch einmal.' });
+  }
+};
+
+/** Express 4 does not catch rejected promises, so async routes go through this. */
+const route = (handler) => (req, res, next) => {
+  Promise.resolve(handler(req, res, next)).catch((error) => {
+    console.error('API-Fehler:', error);
+    if (res.headersSent) return;
+    res.status(500).json({
+      ok: false,
+      error: 'Der Server hat gerade ein Problem. Bitte versuche es gleich noch einmal.',
+    });
+  });
 };
 
 function makeCode() {
@@ -186,11 +203,15 @@ function broadcast(room) {
 }
 
 /** Push fresh coin balances to every open tab of the players in this game. */
-function emitPlayerUpdates(rows) {
+async function emitPlayerUpdates(rows) {
   const ids = new Set(rows.map((row) => row.playerId).filter(Boolean));
   for (const id of ids) {
-    const player = getPlayerById(id);
-    if (player) io.to(`player:${id}`).emit('player:update', { player });
+    try {
+      const player = await getPlayerById(id);
+      if (player) io.to(`player:${id}`).emit('player:update', { player });
+    } catch (error) {
+      console.error('Profil-Update konnte nicht gesendet werden:', error.message);
+    }
   }
 }
 
@@ -209,14 +230,24 @@ function removeRoom(room, reason) {
   rooms.delete(room.code);
 }
 
-/** Save results and end a room exactly once. */
+/** Save results and end a room exactly once. Parallel calls share one save. */
 function finishGame(room) {
+  if (room.status !== 'playing') return Promise.resolve(room.resultsSaved);
+  if (!room.finishing) {
+    room.finishing = saveAndEndGame(room).finally(() => {
+      room.finishing = null;
+    });
+  }
+  return room.finishing;
+}
+
+async function saveAndEndGame(room) {
   room.round.speedOpen = false;
   const results = buildGameResults(room);
   try {
     // Save even a short game with no question yet. The pending record is
     // deleted in the same transaction, so a restart cannot pay twice.
-    saveGameResults(results.rows, room.code);
+    await saveGameResults(results.rows, room.code);
   } catch (error) {
     console.error('Ergebnisse konnten nicht gespeichert werden:', error);
     return false;
@@ -229,30 +260,23 @@ function finishGame(room) {
   room.round.state = 'ended';
   room.round.speedOpen = false;
   broadcast(room);
-  emitPlayerUpdates(results.rows);
+  void emitPlayerUpdates(results.rows);
   return true;
 }
 
 /** End a game when the teacher dashboard and presentation are both gone. */
 function scheduleAutoEnd(room) {
   if (room.autoEndTimer || room.status !== 'playing') return;
-  room.autoEndTimer = setTimeout(() => {
+  const attempt = async () => {
     room.autoEndTimer = null;
     if (room.status !== 'playing') return;
     if (room.teacherSocketIds.size > 0) return;
-    const retry = () => {
-      room.autoEndTimer = null;
-      if (room.status !== 'playing') return;
-      if (!finishGame(room)) {
-        room.autoEndTimer = setTimeout(retry, 30000);
-        room.autoEndTimer.unref?.();
-      }
-    };
-    if (!finishGame(room)) {
-      room.autoEndTimer = setTimeout(retry, 30000);
+    if (!(await finishGame(room)) && room.status === 'playing' && !room.autoEndTimer) {
+      room.autoEndTimer = setTimeout(attempt, 30000);
       room.autoEndTimer.unref?.();
     }
-  }, TEACHER_GRACE_MS);
+  };
+  room.autoEndTimer = setTimeout(attempt, TEACHER_GRACE_MS);
   room.autoEndTimer.unref?.();
 }
 
@@ -387,11 +411,9 @@ function pendingPlayers(room) {
 /** Keep the crash-safety snapshot in sync with the room. */
 function syncPendingGame(room) {
   if (room.status !== 'playing') return;
-  try {
-    startPendingGame(room.code, pendingPlayers(room));
-  } catch (error) {
+  startPendingGame(room.code, pendingPlayers(room)).catch((error) => {
     console.error('Teilnahme konnte nicht gesichert werden:', error.message);
-  }
+  });
 }
 
 /** Kick a student and tell their device why. */
@@ -531,8 +553,8 @@ const bearerToken = (req) => {
   return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 };
 
-const authPlayer = (req, res, next) => {
-  const player = getPlayerByToken(bearerToken(req));
+const authPlayer = route(async (req, res, next) => {
+  const player = await getPlayerByToken(bearerToken(req));
   if (!player) {
     return res.status(401).json({
       ok: false,
@@ -541,7 +563,7 @@ const authPlayer = (req, res, next) => {
   }
   req.player = player;
   return next();
-};
+});
 
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 10;
@@ -579,7 +601,7 @@ app.get('/api/shop', (_req, res) => {
   res.json({ ok: true, items: SHOP_ITEMS });
 });
 
-app.post('/api/players', (req, res) => {
+app.post('/api/players', route(async (req, res) => {
   const name = cleanText(req.body?.name, 24);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (name.length < 2) {
@@ -600,7 +622,7 @@ app.post('/api/players', (req, res) => {
       error: 'Dein Passwort ist zu lang. Nimm höchstens 64 Zeichen.',
     });
   }
-  const result = createPlayer(name, password);
+  const result = await createPlayer(name, password);
   if (!result.ok) {
     const message =
       result.reason === 'weak-password'
@@ -612,9 +634,9 @@ app.post('/api/players', (req, res) => {
     });
   }
   return res.status(201).json({ ok: true, token: result.token, player: result.player });
-});
+}));
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', route(async (req, res) => {
   const name = cleanText(req.body?.name, 24);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (name.length < 2 || password.length < 1) {
@@ -630,20 +652,20 @@ app.post('/api/login', (req, res) => {
       error: 'Zu viele Versuche. Warte ein paar Minuten und versuche es noch einmal.',
     });
   }
-  const result = loginPlayer(name, password);
+  const result = await loginPlayer(name, password);
   if (!result.ok) {
     noteLoginFailure(key);
     return res.status(401).json({ ok: false, error: 'Name oder Passwort stimmt nicht.' });
   }
   loginFailures.delete(key);
   return res.json({ ok: true, token: result.token, player: result.player });
-});
+}));
 
 app.get('/api/me', authPlayer, (req, res) => {
   res.json({ ok: true, player: req.player });
 });
 
-app.patch('/api/me', authPlayer, (req, res) => {
+app.patch('/api/me', authPlayer, route(async (req, res) => {
   const name = cleanText(req.body?.name, 24);
   if (name.length < 2) {
     return res.status(400).json({
@@ -651,7 +673,7 @@ app.patch('/api/me', authPlayer, (req, res) => {
       error: 'Dein Name braucht mindestens 2 Zeichen.',
     });
   }
-  const result = renamePlayer(req.player.id, name);
+  const result = await renamePlayer(req.player.id, name);
   if (!result.ok) {
     return res.status(409).json({
       ok: false,
@@ -659,9 +681,9 @@ app.patch('/api/me', authPlayer, (req, res) => {
     });
   }
   return res.json({ ok: true, player: result.player });
-});
+}));
 
-app.post('/api/me/password', authPlayer, (req, res) => {
+app.post('/api/me/password', authPlayer, route(async (req, res) => {
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (password.length < 4) {
     return res.status(400).json({
@@ -675,7 +697,7 @@ app.post('/api/me/password', authPlayer, (req, res) => {
       error: 'Dein Passwort ist zu lang. Nimm höchstens 64 Zeichen.',
     });
   }
-  const result = setPlayerPassword(req.player.id, password);
+  const result = await setPlayerPassword(req.player.id, password);
   if (!result.ok) {
     return res.status(409).json({
       ok: false,
@@ -683,24 +705,24 @@ app.post('/api/me/password', authPlayer, (req, res) => {
     });
   }
   return res.json({ ok: true, player: result.player });
-});
+}));
 
-app.post('/api/shop/buy', authPlayer, (req, res) => {
+app.post('/api/shop/buy', authPlayer, route(async (req, res) => {
   const item = ITEM_BY_ID.get(String(req.body?.itemId ?? ''));
   if (!item) return res.status(404).json({ ok: false, error: 'Diesen Gegenstand gibt es nicht.' });
   if (item.price === 0) {
     return res.status(400).json({ ok: false, error: 'Dieser Gegenstand kostet keine Coins.' });
   }
-  const result = buyItem(req.player.id, item);
+  const result = await buyItem(req.player.id, item);
   return res.status(result.ok ? 200 : 400).json(result);
-});
+}));
 
-app.post('/api/shop/equip', authPlayer, (req, res) => {
+app.post('/api/shop/equip', authPlayer, route(async (req, res) => {
   const item = ITEM_BY_ID.get(String(req.body?.itemId ?? ''));
   if (!item) return res.status(404).json({ ok: false, error: 'Diesen Gegenstand gibt es nicht.' });
-  const result = equipItem(req.player.id, item);
+  const result = await equipItem(req.player.id, item);
   return res.status(result.ok ? 200 : 400).json(result);
-});
+}));
 
 app.use('/api', (_req, res) => {
   res.status(404).json({ ok: false, error: 'Diese Adresse gibt es nicht.' });
@@ -710,20 +732,20 @@ app.use('/api', (_req, res) => {
 
 io.on('connection', (socket) => {
   // A tab can watch one profile. The token is checked against the database.
-  socket.on('player:subscribe', (payload = {}, ack) => {
+  socket.on('player:subscribe', safeHandler(async (payload, ack) => {
     if (socket.data.playerRoom) {
       socket.leave(socket.data.playerRoom);
       socket.data.playerRoom = null;
     }
-    const player = getPlayerByToken(payload.token);
+    const player = await getPlayerByToken(payload.token);
     if (!player) return reply(ack, { ok: true });
     const room = `player:${player.id}`;
     socket.join(room);
     socket.data.playerRoom = room;
     return reply(ack, { ok: true });
-  });
+  }));
 
-  socket.on('teacher:create', (payload = {}, ack) => {
+  socket.on('teacher:create', safeHandler(async (payload, ack) => {
     const teacherName = cleanText(payload.teacherName, 28);
     const gameName = cleanText(payload.gameName, 40) || 'Buzzer-Runde';
     const mode = payload.mode === 'instant' ? 'instant' : 'all';
@@ -741,9 +763,9 @@ io.on('connection', (socket) => {
       presenterKey: room.presenterKey,
     });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:join', (payload = {}, ack) => {
+  socket.on('teacher:join', safeHandler(async (payload, ack) => {
     const room = getRoom(payload.code);
     if (!room) {
       return reply(ack, { ok: false, error: 'Diesen Raum gibt es nicht. Prüfe den Code.' });
@@ -757,9 +779,9 @@ io.on('connection', (socket) => {
     attachTeacher(socket, room);
     reply(ack, { ok: true, room: publicRoom(room), presenterKey: room.presenterKey });
     broadcast(room);
-  });
+  }));
 
-  socket.on('presenter:join', (payload = {}, ack) => {
+  socket.on('presenter:join', safeHandler(async (payload, ack) => {
     const room = getRoom(payload.code);
     if (!room) {
       return reply(ack, { ok: false, error: 'Diesen Raum gibt es nicht. Prüfe den Code.' });
@@ -774,9 +796,9 @@ io.on('connection', (socket) => {
     socket.data.presenterOf = room.code;
     socket.join(room.code);
     reply(ack, { ok: true, room: publicRoom(room) });
-  });
+  }));
 
-  socket.on('teacher:start', (payload = {}, ack) => {
+  socket.on('teacher:start', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -787,13 +809,16 @@ io.on('connection', (socket) => {
       return reply(ack, { ok: false, error: 'Warte, bis mindestens ein Kind beigetreten ist.' });
     }
     try {
-      startPendingGame(room.code, pendingPlayers(room));
+      await startPendingGame(room.code, pendingPlayers(room));
     } catch (error) {
       console.error('Spielstart konnte nicht gesichert werden:', error.message);
       return reply(ack, {
         ok: false,
         error: 'Das Spiel konnte nicht gestartet werden. Versuche es noch einmal.',
       });
+    }
+    if (room.status !== 'lobby' || !rooms.has(room.code)) {
+      return reply(ack, { ok: false, error: 'Das Spiel läuft schon.' });
     }
     room.status = 'playing';
     room.paused = false;
@@ -802,9 +827,9 @@ io.on('connection', (socket) => {
     resetRound(room, { clearQuestion: true });
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:publish', (payload = {}, ack) => {
+  socket.on('teacher:publish', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -820,9 +845,9 @@ io.on('connection', (socket) => {
     roundStateForPublish(room);
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:arm', (payload = {}, ack) => {
+  socket.on('teacher:arm', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -842,9 +867,9 @@ io.on('connection', (socket) => {
     armRound(room, question);
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:lock', (payload = {}, ack) => {
+  socket.on('teacher:lock', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -863,9 +888,9 @@ io.on('connection', (socket) => {
       return;
     }
     reply(ack, { ok: false, error: 'Der Buzzer ist nicht offen.' });
-  });
+  }));
 
-  socket.on('teacher:mark', (payload = {}, ack) => {
+  socket.on('teacher:mark', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -897,9 +922,9 @@ io.on('connection', (socket) => {
     pushHistory(room, correct);
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:next', (payload = {}, ack) => {
+  socket.on('teacher:next', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -910,9 +935,9 @@ io.on('connection', (socket) => {
     room.questionNumber += 1;
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:award', (payload = {}, ack) => {
+  socket.on('teacher:award', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -925,9 +950,9 @@ io.on('connection', (socket) => {
     student.score = Math.max(0, student.score + delta);
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:kick', (payload = {}, ack) => {
+  socket.on('teacher:kick', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -946,9 +971,9 @@ io.on('connection', (socket) => {
     removeStudent(room, student, 'Die Lehrkraft hat dich aus dem Raum genommen.');
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:pause', (payload = {}, ack) => {
+  socket.on('teacher:pause', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -973,25 +998,25 @@ io.on('connection', (socket) => {
     room.paused = nextPaused;
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:end', (payload = {}, ack) => {
+  socket.on('teacher:end', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
     if (room.status !== 'playing') {
       return reply(ack, { ok: false, error: 'Das Spiel läuft gerade nicht.' });
     }
-    if (!finishGame(room)) {
+    if (!(await finishGame(room))) {
       return reply(ack, {
         ok: false,
         error: 'Die Ergebnisse konnten nicht gespeichert werden. Versuche es noch einmal.',
       });
     }
     reply(ack, { ok: true });
-  });
+  }));
 
-  socket.on('teacher:restart', (payload = {}, ack) => {
+  socket.on('teacher:restart', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
@@ -1010,13 +1035,13 @@ io.on('connection', (socket) => {
     resetRound(room, { clearQuestion: true });
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('teacher:delete', (payload = {}, ack) => {
+  socket.on('teacher:delete', safeHandler(async (payload, ack) => {
     const gate = teacherRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room } = gate;
-    if (room.status === 'playing' && !finishGame(room)) {
+    if (room.status === 'playing' && !(await finishGame(room))) {
       return reply(ack, {
         ok: false,
         error: 'Die Ergebnisse konnten nicht gespeichert werden. Versuche es noch einmal.',
@@ -1024,14 +1049,17 @@ io.on('connection', (socket) => {
     }
     removeRoom(room, 'Die Lehrkraft hat den Raum beendet.');
     reply(ack, { ok: true });
-  });
+  }));
 
-  socket.on('student:join', (payload = {}, ack) => {
+  socket.on('student:join', safeHandler(async (payload, ack) => {
     const room = getRoom(payload.code);
     if (!room) {
       return reply(ack, { ok: false, error: 'Diesen Raum gibt es nicht. Prüfe den Code noch einmal.' });
     }
-    const player = getPlayerByToken(payload.playerToken);
+    const player = await getPlayerByToken(payload.playerToken);
+    if (rooms.get(room.code) !== room) {
+      return reply(ack, { ok: false, error: 'Diesen Raum gibt es nicht mehr.' });
+    }
     if (!player) {
       return reply(ack, {
         ok: false,
@@ -1108,9 +1136,9 @@ io.on('connection', (socket) => {
       room: publicRoom(room),
     });
     broadcast(room);
-  });
+  }));
 
-  socket.on('student:buzz', (payload = {}, ack) => {
+  socket.on('student:buzz', safeHandler(async (payload, ack) => {
     const gate = studentRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room, student } = gate;
@@ -1196,9 +1224,9 @@ io.on('connection', (socket) => {
       winnerName: room.round.winnerName,
     });
     broadcast(room);
-  });
+  }));
 
-  socket.on('student:ready', (payload = {}, ack) => {
+  socket.on('student:ready', safeHandler(async (payload, ack) => {
     const gate = studentRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room, student } = gate;
@@ -1208,9 +1236,9 @@ io.on('connection', (socket) => {
     student.ready = true;
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
-  socket.on('student:leave', (payload = {}, ack) => {
+  socket.on('student:leave', safeHandler(async (payload, ack) => {
     const gate = studentRoom(socket, payload.code);
     if (gate.error) return reply(ack, { ok: false, error: gate.error });
     const { room, student } = gate;
@@ -1219,7 +1247,7 @@ io.on('connection', (socket) => {
     socket.data.studentId = null;
     reply(ack, { ok: true });
     broadcast(room);
-  });
+  }));
 
   socket.on('disconnect', () => {
     for (const room of rooms.values()) {
@@ -1244,58 +1272,55 @@ app.get('/healthz', (_req, res) => {
   res.json({ ok: true, rooms: rooms.size });
 });
 
-app.use(
-  express.static(DIST_DIR, {
-    index: false,
-    setHeaders: (res, filePath) => {
-      if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      }
-    },
-  }),
-);
+let maintenanceTimer = null;
 
-app.use((_req, res) => {
-  res.sendFile(path.join(DIST_DIR, 'index.html'));
-});
-
-setInterval(() => {
+/** Close idle rooms, keep live games marked as running and settle interrupted ones. */
+async function maintenance() {
   const now = Date.now();
   for (const room of [...rooms.values()]) {
     if (now - room.lastActivity > ROOM_TTL_MS) {
-      if (room.status === 'playing' && !finishGame(room)) continue;
+      if (room.status === 'playing' && !(await finishGame(room))) continue;
       removeRoom(room, 'Der Raum wurde nach langer Pause geschlossen.');
     }
   }
-}, 15 * 60 * 1000).unref();
+  const playing = [...rooms.values()].filter((room) => room.status === 'playing');
+  await touchPendingGames(playing.map((room) => room.code));
+  await settlePendingGames();
+}
 
-// Pay participation coins for games that were interrupted by a server stop.
-settlePendingGames();
+/**
+ * Start housekeeping for this instance. The timer is unref'd, so it never keeps
+ * the process alive on its own.
+ */
+export async function startBackground() {
+  // Pay participation coins for games that were interrupted by a server stop.
+  await settlePendingGames();
+  if (maintenanceTimer) return;
+  maintenanceTimer = setInterval(() => {
+    maintenance().catch((error) => console.error('Wartung fehlgeschlagen:', error.message));
+  }, 5 * 60 * 1000);
+  maintenanceTimer.unref();
+}
 
-httpServer.listen(PORT, '0.0.0.0', () => {
-  console.log(`SchulBuzzer läuft auf http://localhost:${PORT}`);
-});
-
-let shuttingDown = false;
-const shutdown = () => {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  for (const room of rooms.values()) {
+/** Save every running game before this instance stops. */
+export async function finishAllGames() {
+  if (maintenanceTimer) {
+    clearInterval(maintenanceTimer);
+    maintenanceTimer = null;
+  }
+  for (const room of [...rooms.values()]) {
     if (room.status !== 'playing') continue;
     try {
-      finishGame(room);
+      await finishGame(room);
     } catch (error) {
       console.error('Spiel konnte beim Herunterfahren nicht gespeichert werden:', error.message);
     }
   }
-  httpServer.close(() => {
-    closeDatabase();
-    process.exit(0);
-  });
-  setTimeout(() => {
-    closeDatabase();
-    process.exit(0);
-  }, 3000).unref();
-};
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+}
+
+/** Tell every open tab that this instance is restarting, so it reconnects right away. */
+export function disconnectAllSockets() {
+  io.disconnectSockets(true);
+}
+
+export { closeDatabase };
